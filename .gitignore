@@ -5,3 +5,6 @@
 local/
 codebase_bundle.txt
 .vscode/
+cache/
+ml-model-cache/
+redis/

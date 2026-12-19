@@ -2,12 +2,16 @@ name: Sync Upstream Immich Compose
 
 on:
   schedule:
-    # Runs at 00:00 every Sunday (weekly)
-    - cron: '0 0 * * 0'
+    # Runs daily at 00:00 UTC
+    - cron: '0 0 * * *'
   workflow_dispatch: # Allows manual run from GitHub Actions UI
 
 permissions:
   contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
 
 jobs:
   sync:
@@ -17,61 +21,118 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Fetch and Check Upstream Release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # 1. Fetch the latest release tag name from official Immich repository
-          LATEST_TAG=$(curl --fail -s https://api.github.com/repos/immich-app/immich/releases/latest | jq -r .tag_name)
+          set -euo pipefail
+
+          # 1. Fetch the latest stable release tag from the official Immich repository.
+          # Authenticate to avoid the unauthenticated 60 requests/hour rate limit on runners.
+          LATEST_TAG=$(curl --fail -s \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/immich-app/immich/releases/latest | jq -r .tag_name)
           if [[ -z "${LATEST_TAG}" || "${LATEST_TAG}" == "null" ]]; then
             echo "[ERROR] Failed to fetch latest upstream release tag." >&2
             exit 1
           fi
-          echo "Latest upstream Immich release tag is $LATEST_TAG"
-          echo "LATEST_TAG=${LATEST_TAG}" >> $GITHUB_ENV
+          echo "Latest upstream Immich release tag is ${LATEST_TAG}"
+          echo "LATEST_TAG=${LATEST_TAG}" >> "$GITHUB_ENV"
 
-          # 2. Download the docker-compose and hardware acceleration files
-          curl --fail -sL "https://github.com/immich-app/immich/releases/download/$LATEST_TAG/docker-compose.yml" -o docker-compose.yml.new
-          curl --fail -sL "https://github.com/immich-app/immich/releases/download/$LATEST_TAG/docker-compose.rootless.yml" -o docker-compose.rootless.yml.new
-          curl --fail -sL "https://github.com/immich-app/immich/releases/download/$LATEST_TAG/hwaccel.transcoding.yml" -o hwaccel.transcoding.yml.new || true
-          curl --fail -sL "https://github.com/immich-app/immich/releases/download/$LATEST_TAG/hwaccel.ml.yml" -o hwaccel.ml.yml.new || true
-
-          # 3. Check if download succeeded and is valid yaml before replacing local files
-          if grep -q "services" docker-compose.yml.new && grep -q "services" docker-compose.rootless.yml.new; then
-            UPDATED=false
-            for f in docker-compose.yml docker-compose.rootless.yml hwaccel.transcoding.yml hwaccel.ml.yml; do
-              if [[ -f "${f}.new" ]]; then
-                if ! cmp -s "$f" "${f}.new" 2>/dev/null; then
-                  mv "${f}.new" "$f"
-                  UPDATED=true
-                else
-                  rm -f "${f}.new"
-                fi
-              fi
-            done
-            echo "UPDATED=${UPDATED}" >> $GITHUB_ENV
-            if [[ "${UPDATED}" == "true" ]]; then
-              echo "New version detected and local files updated."
-            else
-              echo "Local files are already up-to-date with upstream release."
+          # 2. Download the docker-compose and hardware acceleration files.
+          # Fail if any asset is missing instead of silently keeping stale files.
+          assets=(
+            docker-compose.yml
+            docker-compose.rootless.yml
+            hwaccel.transcoding.yml
+            hwaccel.ml.yml
+          )
+          for f in "${assets[@]}"; do
+            curl --fail -sL \
+              "https://github.com/immich-app/immich/releases/download/${LATEST_TAG}/${f}" \
+              -o "${f}.new"
+            if [[ ! -s "${f}.new" ]] || ! grep -q "services:" "${f}.new"; then
+              echo "[ERROR] Downloaded ${f} is empty or not a valid compose file." >&2
+              rm -f *.new
+              exit 1
             fi
+          done
+
+          # 3. Replace local files only when content actually changed.
+          UPDATED=false
+          for f in "${assets[@]}"; do
+            if [[ -f "${f}.new" ]]; then
+              if ! cmp -s "$f" "${f}.new" 2>/dev/null; then
+                mv "${f}.new" "$f"
+                UPDATED=true
+              else
+                rm -f "${f}.new"
+              fi
+            fi
+          done
+
+          # 4. Track the synced upstream version so releases without YAML changes
+          #    are still recorded in repository history.
+          OLD_TAG=""
+          if [[ -f .immich-upstream-version ]]; then
+            OLD_TAG=$(tr -d '[:space:]' < .immich-upstream-version || true)
+          fi
+          if [[ "${OLD_TAG}" != "${LATEST_TAG}" ]]; then
+            printf '%s\n' "${LATEST_TAG}" > .immich-upstream-version
+            UPDATED=true
+          fi
+
+          # 5. Keep the default Immich major version in sync with upstream on major bumps.
+          MAJOR_TAG="v$(printf '%s' "${LATEST_TAG}" | sed -E 's/^v([0-9]+).*/\1/')"
+          for f in .env.example README.md; do
+            if [[ -f "${f}" ]] && grep -qE '^IMMICH_VERSION=v[0-9]+' "${f}"; then
+              if ! grep -qE "^IMMICH_VERSION=${MAJOR_TAG}([[:space:]]|$)" "${f}"; then
+                sed -i -E "s|^(IMMICH_VERSION=)v[0-9]+|\1${MAJOR_TAG}|" "${f}"
+                UPDATED=true
+              fi
+            fi
+          done
+
+          echo "UPDATED=${UPDATED}" >> "$GITHUB_ENV"
+          if [[ "${UPDATED}" == "true" ]]; then
+            echo "Changes detected; local files updated to upstream ${LATEST_TAG}."
           else
-            echo "UPDATED=false" >> $GITHUB_ENV
-            echo "Error: Downloaded files are invalid or incomplete."
-            rm -f *.new
-            exit 1
+            echo "Local files are already up-to-date with upstream release ${LATEST_TAG}."
           fi
 
       - name: Validate Compose Config with Local Override
         if: env.UPDATED == 'true'
         run: |
-          # Validate that upstream compose file remains fully compatible with our override
+          set -euo pipefail
+          # Preserve any existing .env and clean up the temporary one on exit.
+          if [[ -f .env ]]; then
+            cp .env .env.bak
+            trap 'rm -f .env; mv .env.bak .env' EXIT
+          else
+            trap 'rm -f .env' EXIT
+          fi
           cp .env.example .env
-          docker compose config -q
-          rm -f .env
+          # Validate that upstream compose files remain fully compatible with our override.
+          docker compose -f docker-compose.yml -f docker-compose.override.yml config -q
+          docker compose -f docker-compose.rootless.yml -f docker-compose.override.yml config -q
 
       - name: Commit and Push Changes
         if: env.UPDATED == 'true'
         run: |
+          set -euo pipefail
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add docker-compose.yml docker-compose.rootless.yml hwaccel.transcoding.yml hwaccel.ml.yml
+          git add \
+            docker-compose.yml \
+            docker-compose.rootless.yml \
+            hwaccel.transcoding.yml \
+            hwaccel.ml.yml \
+            .immich-upstream-version \
+            .env.example \
+            README.md
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
           git commit -m "Auto-update Immich compose files to upstream release ${LATEST_TAG}"
-          git push origin main
+          git push origin HEAD:main

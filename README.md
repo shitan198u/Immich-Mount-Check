@@ -50,7 +50,7 @@ UPLOAD_LOCATION=/media/username/my-external-drive/immich/uploads   # External HD
 DB_DATA_LOCATION=/home/username/immich/db                          # Host OS SSD (Recommended)
 
 # 3. Immich Version
-IMMICH_VERSION=v3                                                 # Tracks Immich v3 release branch (or pin to e.g. v3.3.5)
+IMMICH_VERSION=v4                                                 # Tracks latest Immich major release (or pin to e.g. v4.0.0)
 
 # 4. (Optional) Advanced Safety
 # EXPECTED_FS_UUID=faedc8fe-b406-43e6-97fc-0dfaeba457cb          # Strict UUID check
@@ -134,6 +134,20 @@ This will automatically:
 │  ✔ Stack stopped cleanly without hanging Docker daemon │
 └────────────────────────────────────────────────────────┘
 ```
+
+---
+
+## ⬆️ Upgrading to Immich v4 (PostgreSQL 19)
+
+The compose files are synced from the latest upstream Immich release. Immich `v4` moves the database image from PostgreSQL 14 to PostgreSQL 19 (`ghcr.io/immich-app/postgres:19-vectorchord1.5.0`), which **cannot start on an existing PostgreSQL 14 data directory**.
+
+Before starting v4 against an existing `DB_DATA_LOCATION`:
+
+1. Back up your database (`DB_DATA_LOCATION`).
+2. Temporarily use the upstream upgrade image `ghcr.io/immich-app/postgres:19-vectorchord1.5.0-upgrade` as described in the [Immich v4 migration guide](https://immich.app/blog/v4-migration) so it migrates the data directory.
+3. Switch back to `ghcr.io/immich-app/postgres:19-vectorchord1.5.0` and set `IMMICH_VERSION=v4` in your `.env`.
+
+For a brand-new installation, no migration is needed — `IMMICH_VERSION=v4` in `.env.example` already matches the v4 compose files.
 
 ---
 
